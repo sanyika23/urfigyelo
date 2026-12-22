@@ -1,0 +1,33 @@
+name: figyelo
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      proba:
+        description: "Csak próbaértesítés küldése"
+        type: boolean
+        default: true
+permissions:
+  contents: write
+concurrency:
+  group: figyelo
+jobs:
+  figyel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 figyelo.py
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          PROBA: ${{ inputs.proba }}
+      - name: Allapot mentese
+        run: |
+          [ -f allapot.json ] || exit 0
+          git add allapot.json
+          git diff --cached --quiet && exit 0
+          git config user.name "urfigyelo"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "allapot frissitese"
+          git push
