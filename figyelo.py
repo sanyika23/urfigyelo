@@ -1,5 +1,5 @@
 """Űr- és katasztrófafigyelő: nyilvános forrásokat néz, kiemelt eseménynél ntfy értesítést küld."""
-import json, math, os, re, sys, urllib.request
+import json, math, os, re, sys, time, urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -7,12 +7,22 @@ BP = ZoneInfo("Europe/Budapest")
 UTC = timezone.utc
 ALLAPOT = "allapot.json"
 LD_KM = 384400
+# Budapest és Pest térsége (NUTS2 kódok)
+SAJAT_TERSEG = {"HU10", "HU11", "HU12"}
 
 
 def le(url):
     req = urllib.request.Request(url, headers={"User-Agent": "urfigyelo/1.0"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        adat = r.read()
+    # átmeneti kiesésnél még kétszer próbálkozik, mielőtt hibát jelez
+    for proba in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                adat = r.read()
+            break
+        except Exception:
+            if proba == 2:
+                raise
+            time.sleep(10 * (proba + 1))
     return json.loads(adat) if adat.strip() else {}
 
 
@@ -131,7 +141,34 @@ def katasztrofak(most, ejjel):
                       (p.get("url") or {}).get("report"))
 
 
-FORRASOK = [aszteroidak, kockazati_lista, napvihar, vilag_rengesek, hazai_rengesek, katasztrofak]
+def idojaras(most, ejjel):
+    r = le("https://feeds.meteoalarm.org/api/v1/warnings/feeds-hungary")
+    hatar = 4 if ejjel else 3  # 3 = narancs, 4 = piros
+    for w in r["warnings"]:
+        a = w["alert"]
+        if a.get("status") != "Actual" or a.get("msgType") == "Cancel":
+            continue
+        for i in a.get("info") or []:
+            if not str(i.get("language", "")).lower().startswith("hu"):
+                continue
+            par = {p["valueName"]: p["value"] for p in i.get("parameter") or []}
+            fok = int(par.get("awareness_level", "0").split(";")[0])
+            kodok = {g.get("value") for t in i.get("area") or [] for g in t.get("geocode") or []}
+            if fok < hatar or not kodok & SAJAT_TERSEG or not i.get("expires"):
+                continue
+            kezd, veg = iso(i.get("onset") or i["effective"]), iso(i["expires"])
+            if veg <= most or kezd - most > timedelta(hours=24):
+                continue
+            szin = "piros" if fok >= 4 else "narancs"
+            fajta = par.get("awareness_type", "").split(";")[0]
+            hol = ", ".join(t.get("areaDesc", "") for t in i["area"])
+            yield esemeny(f"met|{fajta}|{fok}|{kezd.astimezone(BP):%Y%m%d}|{hol}",
+                          f"Időjárás ({szin}): {i.get('event')}",
+                          f"{hol}, {ido(kezd)} - {ido(veg)}. {i.get('description') or ''}".strip()[:600],
+                          "https://www.met.hu/idojaras/veszelyjelzes/")
+
+
+FORRASOK = [aszteroidak, kockazati_lista, napvihar, vilag_rengesek, hazai_rengesek, katasztrofak, idojaras]
 
 
 def kuld(tema, e):
@@ -145,7 +182,7 @@ def fut(most, tema, allapot, kuldo=kuld):
     helyi = most.astimezone(BP)
     ejjel = helyi.hour >= 21 or helyi.hour < 7
     latott = allapot.setdefault("latott", {})
-    hibak = []
+    hibak, okok = [], {}
     for forras in FORRASOK:
         try:
             for e in list(forras(most, ejjel)):
@@ -154,11 +191,12 @@ def fut(most, tema, allapot, kuldo=kuld):
                     latott[e["kulcs"]] = most.isoformat()
         except Exception as ex:
             hibak.append(forras.__name__)
+            okok[forras.__name__] = f"{type(ex).__name__}: {ex}"[:150]
             print(f"HIBA {forras.__name__}: {ex}", file=sys.stderr)
     # ha egy forrás kiesik, naponta egyszer szól, hogy ne tűnjön nyugalomnak
     nap = f"{helyi:%Y-%m-%d}"
     if hibak and not ejjel and allapot.get("hiba_nap") != nap:
-        kuldo(tema, {"cim": "Figyelő: hiányos ellenőrzés", "szoveg": "Nem sikerült lekérni: " + ", ".join(hibak), "link": ""})
+        kuldo(tema, {"cim": "Figyelő: hiányos ellenőrzés", "szoveg": "Nem sikerült lekérni: " + "; ".join(f"{n} ({okok[n]})" for n in hibak), "link": ""})
         allapot["hiba_nap"] = nap
     # régi bejegyzések törlése; a heti bélyeg miatt a tárhely sem marad tevékenység nélkül
     for k, v in list(latott.items()):
